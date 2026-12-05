@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Air Drums — MediaPipe + Web Audio</title>
+  <style>
+    body {
+      margin: 0;
+      background: #0d1017;
+      color: #f3f4f6;
+      font-family: system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 16px;
+    }
+    #stage {
+      position: relative;
+      width: min(92vw, 900px);
+      aspect-ratio: 16 / 9;
+      border-radius: 14px;
+      overflow: hidden;
+      background: #000;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transform: scaleX(-1); /* mirror for natural air-drumming */
+    }
+    button {
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: none;
+      background: #3b82f6;
+      color: white;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: default; }
+  </style>
+</head>
+<body>
+  <button id="startBtn">Enable Camera & Audio</button>
+  <div id="stage">
+    <video id="webcam" autoplay playsinline></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.mjs";
+
+    const startBtn = document.getElementById("startBtn");
+    const video = document.getElementById("webcam");
+    const canvas = document.getElementById("overlay");
+    const ctx = canvas.getContext("2d");
+
+    let audioCtx;
+    let noiseBuffer;
+    let handLandmarker;
+    let lastVideoTime = -1;
+
+    // Normalized drum pad positions (x, y, radius in 0..1 space)
+    const pads = [
+      { id: "crash", label: "CRASH", x: 0.24, y: 0.36, r: 0.13, color: "#f59e0b", flash: 0, lastHit: 0 },
+      { id: "hihat", label: "HI-HAT", x: 0.38, y: 0.46, r: 0.095, color: "#10b981", flash: 0, lastHit: 0 },
+      { id: "snare", label: "SNARE", x: 0.64, y: 0.44, r: 0.10, color: "#ef4444", flash: 0, lastHit: 0 },
+      { id: "kick",  label: "KICK",  x: 0.80, y: 0.32, r: 0.115, color: "#8b5cf6", flash: 0, lastHit: 0 },
+    ];
+
+    // Track previous index fingertip state per hand
+    const prevTips = new Map();
+
+    function initAudio() {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuffer = audioCtx.createBuffer(1, audioCtx.sampleRate * 1.0, audioCtx.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    }
+
+    function playDrum(id, velocity = 0.8) {
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const amp = Math.min(1, Math.max(0.2, velocity));
+
+      if (id === "kick") {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(150, now);
+        osc.frequency.exponentialRampToValueAtTime(36, now + 0.18);
+        gain.gain.setValueAtTime(0.9 * amp, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc.connect(gain).connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.23);
+      } else if (id === "snare") {
+        const noise = audioCtx.createBufferSource();
+        noise.buffer = noiseBuffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = "highpass";
+        filter.frequency.setValueAtTime(900, now);
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0.55 * amp, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        noise.connect(filter).connect(gain).connect(audioCtx.destination);
+        noise.start(now);
+        noise.stop(now + 0.15);
+      } else if (id === "hihat") {
+        const noise = audioCtx.createBufferSource();
+        noise.buffer = noiseBuffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = "highpass";
+        filter.frequency.setValueAtTime(5500, now);
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0.35 * amp, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+        noise.connect(filter).connect(gain).connect(audioCtx.destination);
+        noise.start(now);
+        noise.stop(now + 0.07);
+      } else if (id === "crash") {
+        const noise = audioCtx.createBufferSource();
+        noise.buffer = noiseBuffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = "bandpass";
+        filter.frequency.setValueAtTime(2400, now);
+        filter.Q.setValueAtTime(0.5, now);
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0.8 * amp, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+        noise.connect(filter).connect(gain).connect(audioCtx.destination);
+        noise.start(now);
+        noise.stop(now + 0.66);
+      }
+    }
+
+    async function setup() {
+      startBtn.disabled = true;
+      initAudio();
+
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm"
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+          delegate: "GPU",
+        },
+        runningMode: "VIDEO",
+        numHands: 2,
+      });
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 1280, height: 720 },
+        audio: false,
+      });
+      video.srcObject = stream;
+      video.addEventListener("loadeddata", () => {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        requestAnimationFrame(loop);
+      });
+    }
+
+    function checkHits(tips, nowMs) {
+      for (const tip of tips) {
+        const prev = prevTips.get(tip.key);
+        prevTips.set(tip.key, { x: tip.x, y: tip.y, t: nowMs });
+        if (!prev) continue;
+
+        const dt = Math.max(1, nowMs - prev.t);
+        const vy = (tip.y - prev.y) / dt; // positive = moving downward on screen
+
+        for (const pad of pads) {
+          const dx = tip.x - pad.x;
+          const dy = tip.y - pad.y;
+          const dist = Math.hypot(dx, dy);
+          const insideNow = dist <= pad.r;
+          const wasInside = Math.hypot(prev.x - pad.x, prev.y - pad.y) <= pad.r;
+
+          if (insideNow && !wasInside && vy > 0.00035 && nowMs - pad.lastHit > 90) {
+            pad.lastHit = nowMs;
+            pad.flash = 1.0;
+            playDrum(pad.id, Math.min(1, vy * 700));
+          }
+        }
+      }
+    }
+
+    function drawPads() {
+      const w = canvas.width;
+      const h = canvas.height;
+      const minDim = Math.min(w, h);
+
+      for (const pad of pads) {
+        pad.flash = Math.max(0, pad.flash - 0.07);
+        const cx = pad.x * w;
+        const cy = pad.y * h;
+        const rad = pad.r * minDim;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.fillStyle = pad.color + (pad.flash > 0 ? "66" : "26");
+        ctx.fill();
+        ctx.lineWidth = 3 + pad.flash * 6;
+        ctx.strokeStyle = pad.color;
+        ctx.stroke();
+
+        // Un-mirror label text
+        ctx.translate(cx, cy);
+        ctx.scale(-1, 1);
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 16px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(pad.label, 0, 0);
+        ctx.restore();
+      }
+    }
+
+    function loop(nowMs) {
+      if (video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawPads();
+
+        const results = handLandmarker.detectForVideo(video, nowMs);
+        const tips = [];
+
+        if (results.landmarks) {
+          results.landmarks.forEach((hand, hIdx) => {
+            const idxTip = hand[8]; // index fingertip only
+            if (!idxTip) return;
+
+            tips.push({ key: `${hIdx}-idx`, x: idxTip.x, y: idxTip.y });
+
+            ctx.beginPath();
+            ctx.arc(idxTip.x * canvas.width, idxTip.y * canvas.height, 10, 0, Math.PI * 2);
+            ctx.fillStyle = "#38bdf8";
+            ctx.fill();
+          });
+        }
+
+        checkHits(tips, nowMs);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    startBtn.addEventListener("click", setup);
+  </script>
+</body>
+</html>
